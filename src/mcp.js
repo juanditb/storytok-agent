@@ -1,6 +1,6 @@
-// MCP server over stdio. Every creating tool is two-phase: without
-// `confirm: true` it returns the estimate; with it, it renders. The tool
-// descriptions carry that rule so the model asks the user before spending.
+// MCP server over stdio. Creating tools are two-phase: call without confirm
+// first to get a live cost estimate from StoryTok, show the user the credits,
+// and only call again with confirm=true after they agree.
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
@@ -8,39 +8,42 @@ import path from "node:path"
 import { z } from "zod"
 
 import {
+  DEFAULT_TEXTING_VOICES,
+  DEFAULT_VOICE_ID,
   StoryTokClient,
   StoryTokError,
   VERSION,
-  buildCaptionsJob,
-  buildHighlightsJob,
-  buildSplitscreenJob,
   buildStoryJob,
   buildTextingJob,
-  estimateInputFor,
-  formatCredits,
-  formatMinutes,
-  newIdempotencyKey,
-  probeDurationSeconds,
-  resolveApiKey,
   defaultDownloadDir,
+  estimateInputFor,
+  fetchInlineImage,
+  formatErrorForAgent,
+  newIdempotencyKey,
+  resolveApiKey,
   siteUrl,
+  summarizeEstimate,
 } from "./core.js"
 
 const CONFIRM_RULE =
-  "Two-phase: call without `confirm` first to get the cost estimate, show the user the credits and minutes, and only call again with confirm=true after they agree. Rendering spends credits. Repeating a confirm=true call with identical inputs returns the same job instead of charging again (idempotent_replay: true); pass fresh=true only when the user wants a second render."
+  "Two-phase: call without confirm first to get a live credit estimate from StoryTok, show the user the credits and length, and only call again with confirm=true after they agree. Repeating confirm=true with identical inputs replays the same job without a second charge; pass fresh=true only for a deliberate re-render."
 
-function text(value) {
-  return { content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }] }
+function text(value, extraContent = []) {
+  return {
+    content: [
+      { type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) },
+      ...extraContent,
+    ],
+  }
 }
 
 function errorResult(error) {
-  const message = error instanceof StoryTokError ? `${error.message}${error.code ? ` (${error.code})` : ""}` : String(error?.message ?? error)
-  return { isError: true, content: [{ type: "text", text: message }] }
+  return { isError: true, content: [{ type: "text", text: JSON.stringify(formatErrorForAgent(error), null, 2) }] }
 }
 
 const captionsSchema = z
   .union([
-    z.string().describe("A caption preset id from get_catalog, e.g. 'hormozi', 'karaoke', 'classic'."),
+    z.string().describe("A caption design or preset id from browse_catalog, e.g. 'pulse', 'ribbon', 'hormozi', 'classic'."),
     z.object({
       preset: z.string().optional(),
       font_size: z.number().int().min(16).max(72).optional(),
@@ -55,17 +58,47 @@ const captionsSchema = z
 
 const musicSchema = z
   .union([
-    z.string().describe("A music key from get_catalog (stock or the user's own upload)."),
-    z.object({ key: z.string(), volume: z.number().int().min(0).max(100).default(18) }).describe("Music key plus volume 0–100 (default 18)."),
+    z.string().describe("A music key from browse_catalog (stock, 'auto' for mood-matched music, or 'custom:<id>')."),
+    z.object({ key: z.string(), volume: z.number().int().min(0).max(100).default(18) }).describe("Music key plus volume 0-100."),
   ])
   .optional()
   .describe("Background music. Omit for none.")
 
-/**
- * Map the MCP host's `clientInfo.name` (sent on initialize) to the short
- * client id StoryTok shows in the dashboard, e.g. "claude-code/2.1.0". Unknown
- * hosts keep their own name so they still show up, prefixed to stay distinct.
- */
+const aiVisualsSchema = z
+  .object({
+    style: z.string().min(1).describe("An AI visual look id from browse_catalog(section='ai_visual_styles')."),
+    motion: z.string().optional().describe("Optional paid moving clips option from browse_catalog(section='story_motions')."),
+    cast: z
+      .array(z.object({ name: z.string().min(1).max(40), description: z.string().min(1).max(240) }))
+      .max(6)
+      .optional()
+      .describe("Recurring characters so people stay consistent across scenes."),
+    scene_notes: z.string().max(1000).optional().describe("Visual direction notes applied across scenes."),
+  })
+  .optional()
+
+const stage3dSchema = z
+  .object({
+    look: z.string().min(1).describe("A 3D look id from browse_catalog(section='stage3d'), when enabled on the account."),
+    template: z.string().min(1).optional(),
+    cast: z.array(z.object({ name: z.string().min(1).max(40), description: z.string().min(1).max(240) })).max(6).optional(),
+    notes: z.string().max(1000).optional(),
+  })
+  .optional()
+
+const longformChapterSchema = z.object({
+  title: z.string().min(1).max(120),
+  text: z.string().min(1),
+})
+
+const longformMetaSchema = z.object({
+  niche: z.string().min(1).describe("Documentary niche id from browse_catalog(section='longform')."),
+  minutes: z.number().int().positive().describe("Documentary length in minutes from browse_catalog(section='longform')."),
+  title_options: z.array(z.string().min(1).max(100)).min(1).max(3),
+  description: z.string().max(5000).default(""),
+  thumbnail_variants: z.array(z.object({ id: z.enum(["A", "B", "C"]), text: z.string().min(1).max(22) })).length(3),
+})
+
 export function clientIdFromHost(info) {
   const name = String(info?.name ?? "").toLowerCase()
   const version = String(info?.version ?? "").replace(/[^A-Za-z0-9._-]/g, "").slice(0, 20)
@@ -81,20 +114,36 @@ export function clientIdFromHost(info) {
   return version ? `${id}/${version}` : id
 }
 
+function filterItems(items, query, limit) {
+  if (!Array.isArray(items)) return []
+  const q = query?.trim().toLowerCase()
+  const matched = q
+    ? items.filter((item) => JSON.stringify(item).toLowerCase().includes(q))
+    : items
+  return limit ? matched.slice(0, limit) : matched
+}
+
 export async function createServer({ client } = {}) {
   const apiKey = await resolveApiKey()
-  if (!apiKey) console.error("storytok mcp: no API key found. Set STORYTOK_API_KEY in the MCP config or run `npx -y storytok-agent login`, then restart the MCP server.")
+  if (!apiKey) {
+    console.error("storytok mcp: no API key found. Set STORYTOK_API_KEY in the MCP config or run `npx -y storytok-agent login`, then restart the MCP server.")
+  }
   const api = new StoryTokClient({ apiKey, client: client ?? `mcp/${VERSION}` })
-  const server = new McpServer({ name: "storytok", version: VERSION }, { instructions:
-    `StoryTok renders vertical (1080×1920) narrated, captioned videos: Reddit stories, texting stories, auto captions, split screen and highlight clips. Credits: 1 per rendered minute (2 with premium voices); failed renders refund automatically. ${CONFIRM_RULE} Use get_catalog for valid voice ids, caption presets, chat themes, backgrounds and highlight types before creating. After creating, wait_for_job then download_job so the user gets the file. Site: ${siteUrl()}` })
+  const server = new McpServer(
+    { name: "storytok", version: VERSION },
+    {
+      instructions:
+        `StoryTok renders narrated, captioned videos: AI stories, Reddit gameplay stories, texting stories and 16:9 YouTube documentaries. Call get_account for live balances, limits and pricing, and browse_catalog for valid voice, style, caption, background and music ids. ${CONFIRM_RULE} After creating, poll with get_job(wait_seconds=30) until completed, then download_job if the user wants a local file. Site: ${siteUrl()}`,
+    },
+  )
 
   /* --------------------------- read tools --------------------------- */
 
   server.registerTool(
     "get_account",
     {
-      title: "Account and balance",
-      description: "Credits available (paid + trial), and this key's remaining daily cap. Quote the balance before spending.",
+      title: "Account, balance and live pricing",
+      description: "Live credit balances, active plan, concurrent render limit, daily key cap remaining, and current credit rates from StoryTok.",
       inputSchema: {},
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
@@ -108,33 +157,62 @@ export async function createServer({ client } = {}) {
   )
 
   server.registerTool(
-    "get_catalog",
+    "browse_catalog",
     {
-      title: "Voices, presets, themes, backgrounds",
+      title: "Browse voices, AI styles, captions, backgrounds and music",
       description:
-        "Everything a job may reference: voice ids (with premium flag and language), caption preset ids, chat theme ids, highlight types, background keys, music keys. Call once and reuse; pass `section` to fetch one list.",
+        "Returns valid StoryTok catalog ids directly from the live API. Filter by section, query and limit to keep responses compact. Realistic voices are returned by default; pass include_legacy=true for legacy voices.",
       inputSchema: {
-        section: z.enum(["voices", "caption_presets", "chat_themes", "highlight_types", "backgrounds", "music"]).optional(),
-        language: z.string().optional().describe("Filter voices by language, e.g. 'US English'."),
+        section: z
+          .enum(["voices", "ai_visual_styles", "caption_presets", "story_motions", "chat_themes", "backgrounds", "music", "longform", "stage3d"])
+          .optional(),
+        query: z.string().max(80).optional().describe("Case-insensitive search term, e.g. 'stickman', 'minecraft', 'british'."),
+        limit: z.number().int().min(1).max(100).default(25),
+        include_legacy: z.boolean().default(false).describe("Include legacy Polly voices when listing voices."),
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    async ({ section, language }) => {
+    async ({ section, query, limit, include_legacy }) => {
       try {
         const data = await api.catalog()
-        if (section === "voices" || (!section && language)) {
-          // language only narrows voices; other sections ignore it.
-          const voices = data.voices.filter((v) => !language || String(v.language).toLowerCase().includes(language.toLowerCase()))
-          return text(voices.map((v) => ({ id: v.id, language: v.language, gender: v.gender, accent: v.accent, description: v.description, premium: v.premium })))
+        const voices = (data.voices ?? []).filter((v) => include_legacy || !v.legacy)
+        if (section === "voices") {
+          const filtered = filterItems(voices, query, limit).map((v) => ({
+            id: v.id,
+            name: v.name ?? v.id,
+            language: v.language,
+            gender: v.gender,
+            accent: v.accent,
+            description: v.description,
+            ...(v.legacy ? { legacy: true } : {}),
+          }))
+          return text({ section: "voices", total: voices.length, items: filtered })
         }
-        if (section) return text(data[section])
+        if (section === "longform") {
+          return text({ section: "longform", longform: data.longform ?? null })
+        }
+        if (section === "stage3d") {
+          return text({ section: "stage3d", stage3d: data.stage3d ?? null })
+        }
+        if (section) {
+          const raw = data[section] ?? []
+          return text({ section, total: Array.isArray(raw) ? raw.length : 1, items: Array.isArray(raw) ? filterItems(raw, query, limit) : raw })
+        }
         return text({
-          voices: data.voices.map((v) => `${v.id}${v.premium ? " (premium 2×)" : ""} · ${v.language} · ${v.description}`),
-          caption_presets: data.caption_presets.map((p) => `${p.id}: ${p.description ?? p.label ?? ""}`),
-          chat_themes: data.chat_themes.map((t) => t.id),
-          highlight_types: data.highlight_types,
-          backgrounds: data.backgrounds,
-          music: data.music,
+          formats: data.formats ?? [],
+          default_voice: data.default_voice ?? DEFAULT_VOICE_ID,
+          ...(data.default_texting_voices ? { default_texting_voices: data.default_texting_voices } : {}),
+          voices: filterItems(voices, query, Math.min(limit, 12)).map((v) => `${v.id} (${v.name ?? v.id}) · ${v.language} · ${v.description ?? ""}`),
+          ai_visual_styles: filterItems(data.ai_visual_styles ?? [], query, limit).map((s) => `${s.id}: ${s.label} - ${s.description ?? ""}`),
+          caption_presets: filterItems(data.caption_presets ?? [], query, limit).map((p) => `${p.id}: ${p.description ?? p.label ?? ""}`),
+          story_motions: data.story_motions ?? [],
+          ...(data.motion_clip_credits ? { motion_clip_credits: data.motion_clip_credits } : {}),
+          chat_themes: (data.chat_themes ?? []).map((t) => t.id),
+          backgrounds: filterItems(data.backgrounds ?? [], query, Math.min(limit, 15)),
+          music: filterItems(data.music ?? [], query, Math.min(limit, 15)),
+          ...(data.longform ? { longform: data.longform } : {}),
+          ...(data.stage3d ? { stage3d: data.stage3d } : {}),
+          note: "Pass section + query to browse the full list for any category.",
         })
       } catch (error) {
         return errorResult(error)
@@ -146,7 +224,7 @@ export async function createServer({ client } = {}) {
     "import_reddit_post",
     {
       title: "Read a Reddit post",
-      description: "Fetches a Reddit post URL into a title, a narratable script and intro-card stats (author, upvotes, comments). Free. Use the result with create_story_video.",
+      description: "Fetches a Reddit post URL into a title, a narratable script and intro-card stats (author, upvotes, comments). Free. Pass the returned title and script to create_story_video.",
       inputSchema: { url: z.string().url() },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
@@ -161,52 +239,58 @@ export async function createServer({ client } = {}) {
 
   /* -------------------------- create tools -------------------------- */
 
-  async function createOrEstimate(payload, confirm, { durationSeconds, fresh } = {}) {
-    const estimateInput = estimateInputFor(payload, { durationSeconds })
+  async function createOrEstimate(payload, confirm, { fresh } = {}) {
+    const estimateInput = estimateInputFor(payload)
     const estimate = estimateInput ? (await api.estimate(estimateInput)).estimate : null
     if (!confirm) {
       return text({
-        estimate: estimate ?? { note: "1 credit is reserved now; the charge settles on the source's real length after upload." },
-        summary: estimate
-          ? `≈ ${formatMinutes(estimate.estimated_minutes)}, ${formatCredits(estimate.credits_required)}${estimate.premium_voice ? " (premium voice, 2× rate)" : ""}. Balance ${estimate.balance}.${estimate.shortfall > 0 ? ` Short by ${estimate.shortfall}: add a pack at ${siteUrl()}/pricing.` : ""}`
-          : "Cost is settled on the measured length after upload.",
-        next: estimate?.shortfall > 0 ? "Do not confirm; the user needs more credits." : "Ask the user to confirm this cost, then call again with confirm=true.",
+        estimate,
+        summary: estimate ? summarizeEstimate(estimate) : "Cost settles on rendered length.",
+        next: estimate?.shortfall > 0
+          ? `Do not confirm: short by ${estimate.shortfall} credit(s). Ask the user to upgrade or top up at ${siteUrl()}/pricing.`
+          : "Show the user the credits and estimated length, and call again with confirm=true only after they agree.",
       })
     }
     if (estimate?.shortfall > 0) {
-      throw new StoryTokError(`Not enough credits: need ${estimate.credits_required}, have ${estimate.balance}. Add a pack at ${siteUrl()}/pricing`, { code: "insufficient_credits" })
+      throw new StoryTokError(
+        `Not enough credits: need ${estimate.credits_required}, have ${estimate.balance}.`,
+        { code: "insufficient_credits", details: { shortfall: estimate.shortfall, upgrade_url: `${siteUrl()}/pricing` } },
+      )
     }
     const created = await api.createJob(payload, { idempotencyKey: fresh ? newIdempotencyKey() : undefined })
     return text({
       job: created.job,
       idempotent_replay: Boolean(created.idempotent_replay),
       daily_cap: created.daily_cap,
-      page: `${siteUrl()}/job/${created.job.id}`,
-      next: "Call wait_for_job, then download_job to save the file for the user.",
+      studio_url: `${siteUrl()}/job/${created.job.id}`,
+      next: "Call get_job with wait_seconds=30 until status is completed, then download_job if a local copy is needed.",
     })
   }
 
-  // Story/text tools derive an Idempotency-Key from their inputs, so a retry
-  // returns the same job. Upload tools declare a fresh upload each call, so
-  // they are not idempotent and a retry after a timeout would render twice.
   const createAnnotations = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }
-  const uploadAnnotations = { ...createAnnotations, idempotentHint: false }
 
   server.registerTool(
     "create_story_video",
     {
-      title: "Reddit story video",
-      description: `Narrated story over gameplay with word-timed captions and an optional Reddit intro card. Provide the script yourself (write it in the StoryTok house style: first person, hook in the first sentence, 40–120 seconds) or pass reddit_url. ${CONFIRM_RULE}`,
+      title: "AI story, Reddit story, or 16:9 documentary",
+      description: `Creates a narrated, captioned story video. Pass either background (gameplay footage) or ai_visuals (AI-drawn scenes, optional motion and cast; see browse_catalog). For 16:9 YouTube documentaries, pass aspect_ratio='16:9', ai_visuals, chapters and longform. ${CONFIRM_RULE}`,
       inputSchema: {
-        title: z.string().min(1).max(300).optional().describe("Video title (≤80 characters reads best). Taken from the post when reddit_url is given."),
-        script: z.string().min(1).max(12000).optional().describe("The narration. Omit when passing reddit_url."),
-        reddit_url: z.string().url().optional().describe("Import title, script and intro stats from this post instead of writing them."),
-        voice: z.string().default("Joanna").describe("Voice id from get_catalog. Premium voices cost 2× per minute."),
+        title: z.string().min(1).max(300).optional().describe("Video title (under 80 chars reads best). Filled from reddit_url if omitted."),
+        script: z.string().min(1).max(50000).optional().describe("Narration script. Omit when passing reddit_url."),
+        reddit_url: z.string().url().optional().describe("Import title, script and intro stats from a Reddit URL."),
+        voice: z.string().default(DEFAULT_VOICE_ID).describe("Voice id from browse_catalog(section='voices'). Defaults to Brian."),
         speed: z.number().min(0.8).max(1.5).default(1.2),
-        background: z.string().describe("Background key from get_catalog, e.g. 'Minecraft 4.mp4', or 'custom:<id>' for the user's own footage."),
+        background: z.string().optional().describe("Gameplay background key from browse_catalog, e.g. 'Minecraft 4.mp4'. Mutually exclusive with ai_visuals and stage3d."),
+        ai_visuals: aiVisualsSchema.describe("AI-drawn story scenes. Mutually exclusive with background and stage3d."),
+        stage3d: stage3dSchema.describe("3D story settings (only when enabled on the account; check browse_catalog)."),
         captions: captionsSchema,
-        intro: z.boolean().default(false).describe("Open with a Reddit-style title card."),
+        intro: z.boolean().default(false).describe("Open with a Reddit-style intro card (9:16 only)."),
         intro_username: z.string().max(40).optional(),
+        hook_title: z.union([z.boolean(), z.object({ text: z.string().min(1).max(90) })]).optional().describe("Opening label over the first 2 seconds."),
+        sound_effects: z.boolean().optional().describe("AI stories include synthesized sound effects by default; false disables them."),
+        aspect_ratio: z.enum(["9:16", "16:9"]).optional(),
+        chapters: z.array(longformChapterSchema).min(2).max(40).optional().describe("16:9 documentary chapters."),
+        longform: longformMetaSchema.optional().describe("16:9 documentary metadata."),
         music: musicSchema,
         confirm: z.boolean().default(false),
         fresh: z.boolean().default(false).describe("Force a new render even if identical inputs rendered recently."),
@@ -227,7 +311,26 @@ export async function createServer({ client } = {}) {
           introUpvotes = post.metadata.score || undefined
           introComments = post.metadata.num_comments || undefined
         }
-        const payload = buildStoryJob({ title, script, voice: args.voice, speed: args.speed, background: args.background, captions: args.captions, intro: args.intro, introUsername, introUpvotes, introComments, music: args.music })
+        const payload = buildStoryJob({
+          title,
+          script,
+          voice: args.voice,
+          speed: args.speed,
+          background: args.background,
+          aiVisuals: args.ai_visuals,
+          stage3d: args.stage3d,
+          captions: args.captions,
+          intro: args.intro,
+          introUsername,
+          introUpvotes,
+          introComments,
+          hookTitle: args.hook_title,
+          soundEffects: args.sound_effects,
+          aspectRatio: args.aspect_ratio,
+          chapters: args.chapters,
+          longform: args.longform,
+          music: args.music,
+        })
         return await createOrEstimate(payload, args.confirm, { fresh: args.fresh })
       } catch (error) {
         return errorResult(error)
@@ -239,27 +342,27 @@ export async function createServer({ client } = {}) {
     "create_texting_story",
     {
       title: "Texting story video",
-      description: `A phone conversation revealed bubble by bubble over gameplay, one voice per side. Write 10–30 short messages with a twist; put pause 'short' or 'long' before reveals. ${CONFIRM_RULE}`,
+      description: `Phone chat revealed bubble by bubble over gameplay, one voice per side. Write 10-30 short messages with a reveal; put pause 'short' or 'long' before twists. ${CONFIRM_RULE}`,
       inputSchema: {
-        contact: z.string().min(1).max(40).describe("The other person's name shown in the chat header (their messages are on the left)."),
+        contact: z.string().min(1).max(40).describe("The other person's name in the chat header (left side)."),
         messages: z
           .array(
             z.object({
-              side: z.enum(["left", "right"]).describe("left = the contact, right = 'you'"),
+              side: z.enum(["left", "right"]).describe("left = the contact, right = you"),
               text: z.string().min(1).max(240),
-              pause: z.enum(["none", "short", "medium", "long"]).default("none").describe("Extra typing pause before this message."),
+              pause: z.enum(["none", "short", "medium", "long"]).default("none"),
             }),
           )
           .min(1)
           .max(60),
         title: z.string().max(300).optional(),
-        theme: z.enum(["imessage_dark", "imessage_light", "whatsapp", "android", "instagram", "snapchat"]).default("imessage_dark"),
-        left_voice: z.string().default("Matthew"),
-        right_voice: z.string().default("Joanna"),
-        narration: z.enum(["both", "none"]).default("both").describe("'none' shows bubbles with reading pauses and no voices (cheaper)."),
+        theme: z.string().default("imessage_dark").describe("Chat theme id from browse_catalog(section='chat_themes')."),
+        left_voice: z.string().default(DEFAULT_TEXTING_VOICES.left),
+        right_voice: z.string().default(DEFAULT_TEXTING_VOICES.right),
+        narration: z.enum(["both", "none"]).default("both"),
         speed: z.number().min(0.8).max(1.5).default(1.2),
         sfx: z.boolean().default(true).describe("Sent/received pop as each bubble lands."),
-        background: z.string(),
+        background: z.string().describe("Background key from browse_catalog(section='backgrounds')."),
         music: musicSchema,
         confirm: z.boolean().default(false),
         fresh: z.boolean().default(false),
@@ -268,99 +371,19 @@ export async function createServer({ client } = {}) {
     },
     async (args) => {
       try {
-        const payload = buildTextingJob({ title: args.title, contact: args.contact, messages: args.messages, theme: args.theme, voices: { left: args.left_voice, right: args.right_voice }, narration: args.narration, speed: args.speed, sfx: args.sfx, background: args.background, music: args.music })
+        const payload = buildTextingJob({
+          title: args.title,
+          contact: args.contact,
+          messages: args.messages,
+          theme: args.theme,
+          voices: { left: args.left_voice, right: args.right_voice },
+          narration: args.narration,
+          speed: args.speed,
+          sfx: args.sfx,
+          background: args.background,
+          music: args.music,
+        })
         return await createOrEstimate(payload, args.confirm, { fresh: args.fresh })
-      } catch (error) {
-        return errorResult(error)
-      }
-    },
-  )
-
-  const uploadSchema = {
-    file_path: z.string().describe("Absolute path to a local MP4/MOV/WebM the user wants processed."),
-    title: z.string().max(140).optional(),
-    captions: captionsSchema,
-    trim: z.object({ start: z.number().min(0), end: z.number().positive() }).optional().describe("Seconds; omit to use the whole video."),
-    confirm: z.boolean().default(false),
-    fresh: z.boolean().default(false),
-  }
-
-  async function withUpload(args, build, { fresh } = {}) {
-    const durationSeconds = await probeDurationSeconds(args.file_path)
-    if (!args.confirm) {
-      // Estimate from the local file without uploading anything yet.
-      const payload = build("pending-upload")
-      const estimateInput = estimateInputFor(payload, { durationSeconds })
-      const estimate = estimateInput ? (await api.estimate(estimateInput)).estimate : null
-      return text({
-        estimate: estimate ?? { note: "Install ffprobe to estimate before uploading; otherwise 1 credit is reserved and the charge settles on the real length." },
-        summary: estimate ? `${formatMinutes(estimate.estimated_minutes)} of source → ${formatCredits(estimate.credits_required)}. Balance ${estimate.balance}.` : "Cost settles on the measured length.",
-        next: estimate?.shortfall > 0 ? "Do not confirm; the user needs more credits." : "Ask the user to confirm, then call again with confirm=true (the file uploads then).",
-      })
-    }
-    const uploadId = await api.uploadFile(args.file_path)
-    return createOrEstimate(build(uploadId), true, { durationSeconds, fresh })
-  }
-
-  server.registerTool(
-    "create_captions_video",
-    {
-      title: "Auto captions",
-      description: `Transcribes a local speaking video and burns styled word-level captions into a vertical export. ${CONFIRM_RULE}`,
-      inputSchema: { ...uploadSchema, bar_style: z.enum(["blur", "black"]).default("blur").describe("How landscape sources fill 9:16.") },
-      annotations: uploadAnnotations,
-    },
-    async (args) => {
-      try {
-        return await withUpload(args, (uploadId) => buildCaptionsJob({ title: args.title, uploadId, captions: args.captions, trim: args.trim, barStyle: args.bar_style }), { fresh: args.fresh })
-      } catch (error) {
-        return errorResult(error)
-      }
-    },
-  )
-
-  server.registerTool(
-    "create_splitscreen_video",
-    {
-      title: "Split screen video",
-      description: `Classic: the user's video on top, gameplay below. Streamer: cuts the facecam region out of one stream VOD and stacks it over the full frame; ask the user roughly where the facecam sits. ${CONFIRM_RULE}`,
-      inputSchema: {
-        ...uploadSchema,
-        layout: z.enum(["classic", "streamer"]).default("classic"),
-        background: z.string().optional().describe("Required for classic: a background key from get_catalog."),
-        facecam: z.object({ x: z.number().min(0).max(1), y: z.number().min(0).max(1), w: z.number().min(0.05).max(1), h: z.number().min(0.05).max(1) }).optional().describe("Streamer only: facecam rectangle as fractions of the frame."),
-        bar_style: z.enum(["blur", "black"]).default("blur"),
-      },
-      annotations: uploadAnnotations,
-    },
-    async (args) => {
-      try {
-        return await withUpload(args, (uploadId) => buildSplitscreenJob({ title: args.title, uploadId, layout: args.layout, background: args.background, facecam: args.facecam, captions: args.captions, trim: args.trim, barStyle: args.bar_style }), { fresh: args.fresh })
-      } catch (error) {
-        return errorResult(error)
-      }
-    },
-  )
-
-  server.registerTool(
-    "create_highlights",
-    {
-      title: "Highlight clips",
-      description: `Transcribes a long local video, has AI pick the best moments, and exports 1–20 vertical clips ranked by a 0–100 score with a hook line each. ${CONFIRM_RULE}`,
-      inputSchema: {
-        ...uploadSchema,
-        clip_count: z.number().int().min(1).max(20).default(3),
-        highlight_type: z.enum(["engaging_content", "funny_moments", "comedy_highlights", "key_insights", "educational_content", "epic_gameplay", "gaming_highlights", "quotable_moments", "engaging_discussions", "business_insights", "professional_advice", "high_energy", "emotional_moments"]).default("engaging_content"),
-        clip_style: z.enum(["subtitles", "splitscreen"]).default("subtitles"),
-        backgrounds: z.array(z.string()).max(10).default([]).describe("Required for clip_style 'splitscreen' (at least one background key to rotate through); ignored otherwise."),
-        auto_length: z.boolean().default(true).describe("Let AI pick each clip's length (15–60 s)."),
-        clip_length: z.number().int().min(10).max(90).default(30).describe("Fixed clip length when auto_length is false."),
-      },
-      annotations: uploadAnnotations,
-    },
-    async (args) => {
-      try {
-        return await withUpload(args, (uploadId) => buildHighlightsJob({ title: args.title, uploadId, clipCount: args.clip_count, clipLength: args.clip_length, autoLength: args.auto_length, clipStyle: args.clip_style, highlightType: args.highlight_type, backgrounds: args.backgrounds, captions: args.captions, trim: args.trim }), { fresh: args.fresh })
       } catch (error) {
         return errorResult(error)
       }
@@ -372,43 +395,44 @@ export async function createServer({ client } = {}) {
   server.registerTool(
     "get_job",
     {
-      title: "Job status",
-      description: "Status, stage, progress, credits charged, and once finished the download URL (and per-clip URLs for highlights).",
-      inputSchema: { job_id: z.string().uuid() },
+      title: "Job status and wait",
+      description:
+        "Returns status, stage, progress, studio_url, credits charged, and once completed a signed download_url plus an inline preview image when available. Pass wait_seconds (up to 45) to long-poll without tight loops.",
+      inputSchema: {
+        job_id: z.string().uuid(),
+        wait_seconds: z.number().int().min(0).max(45).default(0).describe("Hold up to 45 s until the job finishes or changes."),
+      },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    async ({ job_id }) => {
+    async ({ job_id, wait_seconds }, extra) => {
       try {
-        return text(await api.getJob(job_id))
-      } catch (error) {
-        return errorResult(error)
-      }
-    },
-  )
-
-  server.registerTool(
-    "wait_for_job",
-    {
-      title: "Wait for a render",
-      description: "Blocks until the job finishes or timeout_s passes (renders usually take 30–180 s), sending progress notifications while it waits. Returns the finished job or a still-running snapshot with timed_out=true; call again to keep waiting.",
-      inputSchema: { job_id: z.string().uuid(), timeout_s: z.number().int().min(5).max(600).default(180) },
-      annotations: { readOnlyHint: true, openWorldHint: true },
-    },
-    async ({ job_id, timeout_s }, extra) => {
-      try {
+        const result = await api.getJob(job_id, { wait: wait_seconds })
         const progressToken = extra?._meta?.progressToken
-        const onProgress = async (job) => {
-          if (progressToken === undefined || !extra?.sendNotification) return
-          try {
-            await extra.sendNotification({
+        if (progressToken !== undefined && extra?.sendNotification && result.job) {
+          await extra
+            .sendNotification({
               method: "notifications/progress",
-              params: { progressToken, progress: Number(job.progress ?? 0), total: 100, message: `${job.status}${job.stage ? ` · ${job.stage}` : ""}` },
+              params: {
+                progressToken,
+                progress: Number(result.job.progress ?? 0),
+                total: 100,
+                message: `${result.job.status}${result.job.stage ? ` | ${result.job.stage}` : ""}`,
+              },
             })
-          } catch {
-            // A host that dropped the request is not a reason to stop waiting.
-          }
+            .catch(() => undefined)
         }
-        return text(await api.waitForJob(job_id, { timeoutS: timeout_s, onProgress }))
+        const terminal = ["completed", "failed", "canceled"].includes(result.job?.status)
+        const image = await fetchInlineImage(result.thumbnail_url)
+        return text(
+          {
+            ...result,
+            studio_url: result.studio_url ?? `${siteUrl()}/job/${job_id}`,
+            ...(!terminal && wait_seconds > 0
+              ? { timed_out: true, next: "Still rendering. Call get_job again with wait_seconds=30." }
+              : {}),
+          },
+          image ? [image] : [],
+        )
       } catch (error) {
         return errorResult(error)
       }
@@ -418,18 +442,18 @@ export async function createServer({ client } = {}) {
   server.registerTool(
     "download_job",
     {
-      title: "Download the video",
-      description: "Saves the finished MP4 (or every highlight clip plus the zip) into dest_dir on this machine and returns the file paths. Use after wait_for_job reports completed.",
+      title: "Download the finished video",
+      description: "Saves the finished MP4 into dest_dir on this machine and returns the saved file path(s). Use after get_job reports completed.",
       inputSchema: {
         job_id: z.string().uuid(),
-        dest_dir: z.string().optional().describe(`Absolute directory to save into. Pass the user's project or target folder; if omitted the server uses its own working directory (${defaultDownloadDir()}).`),
+        dest_dir: z.string().optional().describe(`Absolute directory to save into. Defaults to ${defaultDownloadDir()}.`),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     async ({ job_id, dest_dir }) => {
       try {
         const saved = await api.download(job_id, dest_dir && path.isAbsolute(dest_dir) ? dest_dir : path.resolve(defaultDownloadDir(), dest_dir ?? "."))
-        return text({ files: saved.files, job: saved.job })
+        return text({ files: saved.files, job: saved.job, studio_url: `${siteUrl()}/job/${job_id}` })
       } catch (error) {
         return errorResult(error)
       }
@@ -439,18 +463,19 @@ export async function createServer({ client } = {}) {
   server.registerTool(
     "list_jobs",
     {
-      title: "Recent renders",
-      description: "The user's recent jobs, newest first. Filter by status or format.",
+      title: "Recent videos",
+      description: "The user's recent jobs, newest first. Filter by status or type.",
       inputSchema: {
         limit: z.number().int().min(1).max(100).default(20),
         status: z.enum(["queued", "starting", "processing", "completed", "failed", "canceled"]).optional(),
-        job_type: z.enum(["stories", "fake_text", "subtitles", "splitscreen", "highlights"]).optional(),
+        job_type: z.enum(["stories", "fake_text"]).optional(),
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
     async ({ limit, status, job_type }) => {
       try {
-        return text((await api.listJobs({ limit, status, jobType: job_type })).jobs)
+        const jobs = (await api.listJobs({ limit, status, jobType: job_type })).jobs ?? []
+        return text(jobs.map((job) => ({ ...job, studio_url: `${siteUrl()}/job/${job.id}` })))
       } catch (error) {
         return errorResult(error)
       }
@@ -462,18 +487,40 @@ export async function createServer({ client } = {}) {
   server.registerResource(
     "catalog",
     "storytok://catalog",
-    { title: "StoryTok catalog", description: "Voices, caption presets, chat themes, highlight types, backgrounds and music keys.", mimeType: "application/json" },
+    { title: "StoryTok catalog", description: "Live voices, AI looks, caption designs and presets, chat themes, backgrounds and music.", mimeType: "application/json" },
     async (uri) => ({ contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(await api.catalog(), null, 2) }] }),
   )
 
   /* ----------------------------- prompts ---------------------------- */
 
   server.registerPrompt(
+    "ai-story",
+    {
+      title: "Write and render an AI story",
+      description: "Writes an illustrated story script, picks a look and voice, quotes credits, and renders after approval.",
+      argsSchema: { idea: z.string().describe("Story premise"), style: z.string().optional(), voice: z.string().optional() },
+    },
+    ({ idea, style, voice }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: `Make a StoryTok AI story video from this idea: ${idea}
+
+Call get_account and browse_catalog first${style ? ` (prefer style ${style})` : ""}${voice ? ` (prefer voice ${voice})` : ""}. Write a punchy first-person script (110-180 words, hook in the first sentence, clear visual beats). Call create_story_video with ai_visuals and confirm=false first, show me the script and live credit quote, and render only after I agree.`,
+          },
+        },
+      ],
+    }),
+  )
+
+  server.registerPrompt(
     "reddit-story",
     {
       title: "Write and render a Reddit story",
-      description: "Turns an idea or a Reddit post into a StoryTok-style script, then renders it.",
-      argsSchema: { idea: z.string().describe("A premise, or a Reddit post URL"), voice: z.string().optional(), background: z.string().optional() },
+      description: "Turns an idea or a Reddit post into a StoryTok script over gameplay, quotes credits, and renders after approval.",
+      argsSchema: { idea: z.string().describe("A premise or a Reddit post URL"), voice: z.string().optional(), background: z.string().optional() },
     },
     ({ idea, voice, background }) => ({
       messages: [
@@ -483,9 +530,7 @@ export async function createServer({ client } = {}) {
             type: "text",
             text: `Make a StoryTok Reddit story video from this: ${idea}
 
-Rules for the script: first person, present tense where it fits, a hook in the first sentence, 90–220 words (about 40–90 seconds), concrete details, one twist, end on the consequence. Do not read a post verbatim; rewrite it as an original telling. Suggest a title of at most 80 characters.
-
-Then: call get_catalog if you need voice or background ids${voice ? ` (use voice ${voice})` : ""}${background ? ` (use background ${background})` : ""}, call create_story_video without confirm to get the cost, show me the script and the cost, and only render after I say yes. When it finishes, download it here.`,
+Write a first-person story (90-220 words, hook in the first sentence, one twist, title under 80 chars). Call browse_catalog if you need voice or background ids${voice ? ` (use voice ${voice})` : ""}${background ? ` (use background ${background})` : ""}, call create_story_video without confirm to get the live quote, show me the script and cost, and render only after I say yes.`,
           },
         },
       ],
@@ -496,7 +541,7 @@ Then: call get_catalog if you need voice or background ids${voice ? ` (use voice
     "texting-story",
     {
       title: "Write and render a texting story",
-      description: "Turns a premise into a 15–30 message conversation with reveals, then renders it.",
+      description: "Turns a premise into a 15-30 message chat with reveals, quotes credits, and renders after approval.",
       argsSchema: { premise: z.string(), contact: z.string().optional() },
     },
     ({ premise, contact }) => ({
@@ -507,7 +552,7 @@ Then: call get_catalog if you need voice or background ids${voice ? ` (use voice
             type: "text",
             text: `Write a texting story for StoryTok: ${premise}${contact ? ` The other person is "${contact}".` : ""}
 
-15–30 messages, each under 120 characters, lowercase texting voice, the reader should always be one message ahead of the reveal. Put pause "long" before the two biggest reveals. Then call create_texting_story without confirm, show me the conversation and the cost, and render only after I agree. Download the result when it finishes.`,
+15-30 messages, each under 120 characters, lowercase texting voice, pause "long" before the two biggest reveals. Call create_texting_story without confirm, show me the conversation and live credit quote, and render only after I agree.`,
           },
         },
       ],
@@ -521,8 +566,6 @@ Then: call get_catalog if you need voice or background ids${voice ? ` (use voice
 export async function runMcp(options = {}) {
   const server = await createServer(options)
   if (!options.client) {
-    // Attribute renders to the host (Claude Code, Cursor…) once it introduces
-    // itself, unless --client pinned the name explicitly.
     server.server.oninitialized = () => {
       server.api.client = clientIdFromHost(server.server.getClientVersion())
     }

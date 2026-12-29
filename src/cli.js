@@ -10,54 +10,46 @@ import {
   StoryTokClient,
   StoryTokError,
   VERSION,
-  buildCaptionsJob,
-  buildHighlightsJob,
-  buildSplitscreenJob,
   buildStoryJob,
   buildTextingJob,
+  defaultDownloadDir,
   estimateInputFor,
   formatCredits,
-  formatMinutes,
   newIdempotencyKey,
-  probeDurationSeconds,
-  defaultDownloadDir,
   readConfig,
   resolveApiKey,
   siteUrl,
+  summarizeEstimate,
   writeConfig,
 } from "./core.js"
 
-const HELP = `storytok ${VERSION} — make StoryTok videos from the terminal or any coding agent
+const HELP = `storytok ${VERSION} - make StoryTok videos from the terminal or any coding agent
 
 Usage: storytok <command> [options]
 
   login [--client <name>]         Connect this machine to your StoryTok account (prints a code + link to approve; --timeout S)
   logout                          Forget the stored key
-  account                         Balance, trial credits, daily cap
-  catalog [--voices|--backgrounds|--presets|--themes|--types|--music]
-  estimate <format> [inputs]      Credits a render would reserve (same inputs as the create commands)
+  account                         Balance, plan, live pricing and daily cap
+  catalog [--voices|--ai-styles|--presets|--themes|--backgrounds|--music|--longform] [--legacy-voices]
+  estimate <story|text> [inputs]  Credits a render would reserve (same inputs as the create commands)
 
   story      --title T --script S | --script-file F | --script - (stdin) | --reddit URL
-             [--voice V --speed 1.2 --background B --captions P --intro --intro-username U --intro-upvotes N --intro-comments N --music K --bars blur|black]
-  text       --contact NAME --messages FILE.json | --message "left: hi" --message "right: hey" [--theme T --left-voice V --right-voice V --no-narration --no-sfx --background B --music K]
-  captions   <video> [--captions P --trim 0:10-1:30 --bars blur|black --music K]
-  splitscreen <video> --background B | --layout streamer [--facecam x,y,w,h] [--captions P]
-  highlights <video> [--clips 3 --type engaging_content --style subtitles|splitscreen --backgrounds A,B --length 30 --fixed-length]
+             (--background B | --ai-style S [--motion off|hook|key|all] [--scene-notes TEXT])
+             [--voice V --speed 1.2 --captions P --intro --intro-username U --intro-upvotes N --intro-comments N --music K]
+  text       --contact NAME --messages FILE.json | --message "left: hi" --message "right: hey"
+             [--theme T --left-voice V --right-voice V --no-narration --no-sfx --background B --music K]
 
   job <id> [--wait]               Status, or block until finished
   wait <id> [--timeout 240]       Block until finished, then print the result
-  estimate captions|splitscreen|highlights --seconds N   Cost for a source of N seconds without a file
-  download <id> [--out DIR]       Save the MP4 (or clips + zip)
-  jobs [--limit 20 --status S --type T]
+  download <id> [--out DIR]       Save the finished MP4
+  jobs [--limit 20 --status S --type stories|fake_text]
   reddit <url>                    Read a Reddit post into title + script
-  mcp                             Run the MCP server over stdio (for Claude Code, Cursor, Codex …)
+  mcp                             Run the MCP server over stdio (for Claude Code, Cursor, Codex ...)
 
-Common flags: --yes (skip the cost confirmation), --wait (block until rendered), --out DIR (download when done), --json (machine output), --fresh (force a new render of identical inputs)
+Common flags: --yes (skip cost prompt), --wait (block until rendered), --out DIR (download when done), --json (machine output), --fresh (force a new render)
 Keys: STORYTOK_API_KEY env var or \`storytok login\`. Docs: ${siteUrl()}/developers/agents`
 
-/** Flags that never take a value, so `--wait ./clip.mp4` keeps the file as a positional. */
-const BOOLEAN_FLAGS = new Set(["yes", "wait", "json", "fresh", "intro", "fixedLength", "help", "version", "narration", "sfx"])
-/** Flags that may repeat (collected into arrays). Any other repeated flag is an error. */
+const BOOLEAN_FLAGS = new Set(["yes", "wait", "json", "fresh", "intro", "help", "version", "narration", "sfx", "legacyVoices", "hookTitle"])
 const LIST_FLAGS = new Set(["message"])
 
 export function parseArgs(argv) {
@@ -107,19 +99,6 @@ function asNumber(value, fallback) {
   return Number.isFinite(n) ? n : fallback
 }
 
-function parseTrim(value) {
-  if (!value || value === true) return undefined
-  const [start, end] = String(value).split("-")
-  return { start: clock(start), end: clock(end) }
-}
-
-function clock(value) {
-  if (!value) return undefined
-  const parts = value.split(":").map(Number)
-  if (parts.some((n) => !Number.isFinite(n))) return undefined
-  return parts.reduce((acc, n) => acc * 60 + n, 0)
-}
-
 function print(value) {
   output.write(typeof value === "string" ? `${value}\n` : `${JSON.stringify(value, null, 2)}\n`)
 }
@@ -135,28 +114,18 @@ async function confirm(question) {
   }
 }
 
-function describeEstimate(estimate) {
-  const bits = [`≈ ${formatMinutes(estimate.estimated_minutes)} of video`, `${formatCredits(estimate.credits_required)}${estimate.premium_voice ? " (premium voice, 2×)" : ""}`]
-  bits.push(`balance ${estimate.balance}`)
-  if (estimate.shortfall > 0) bits.push(`short by ${estimate.shortfall}`)
-  return bits.join(" · ")
-}
-
-/**
- * Shared create flow: estimate → confirm (unless --yes) → create → optional
- * wait/download. Returns the API response.
- */
-async function createFlow(client, payload, { flags, durationSeconds, json }) {
-  const estimateInput = estimateInputFor(payload, { durationSeconds })
+async function createFlow(client, payload, { flags, json }) {
+  const estimateInput = estimateInputFor(payload)
   let estimate = null
   if (estimateInput) {
     estimate = (await client.estimate(estimateInput)).estimate
-    if (!json) print(`Estimate: ${describeEstimate(estimate)}`)
+    if (!json) print(`Estimate: ${summarizeEstimate(estimate)}`)
     if (estimate.shortfall > 0) {
-      throw new StoryTokError(`Not enough credits: need ${estimate.credits_required}, have ${estimate.balance}. Add a pack at ${siteUrl()}/pricing`, { code: "insufficient_credits" })
+      throw new StoryTokError(
+        `Not enough credits: need ${estimate.credits_required}, have ${estimate.balance}. Upgrade or top up at ${siteUrl()}/pricing`,
+        { code: "insufficient_credits" },
+      )
     }
-  } else if (!json) {
-    print("Estimate: 1 credit reserved now; settled on the source's real length after upload.")
   }
 
   if (!flags.yes) {
@@ -170,7 +139,7 @@ async function createFlow(client, payload, { flags, durationSeconds, json }) {
   if (created.idempotent_replay && !json) print("Same inputs as a recent render; returning that job instead of rendering again (use --fresh to force).")
   let result = created
   if (flags.wait || flags.out) {
-    if (!json) print(`Queued ${created.job.id}. Waiting…`)
+    if (!json) print(`Queued ${created.job.id}. Waiting...`)
     result = await client.waitForJob(created.job.id, {
       timeoutS: asNumber(flags.timeout, 240),
       onProgress: (job) => {
@@ -189,11 +158,6 @@ async function createFlow(client, payload, { flags, durationSeconds, json }) {
   return result
 }
 
-/**
- * The script comes from --script, --script-file, or stdin when `--script -`
- * is passed. Stdin is never read implicitly: agent harnesses hand child
- * processes an open pipe, and a silent read would hang until it closes.
- */
 async function readScript(flags) {
   if (flags.script === "-") {
     const chunks = []
@@ -230,6 +194,15 @@ async function readMessages(flags) {
   })
 }
 
+function storyAiVisualsFromFlags(flags) {
+  if (!flags.aiStyle) return undefined
+  return {
+    style: String(flags.aiStyle),
+    ...(flags.motion ? { motion: String(flags.motion) } : {}),
+    ...(flags.sceneNotes ? { scene_notes: String(flags.sceneNotes) } : {}),
+  }
+}
+
 export async function runCli(argv) {
   const { _: positional, flags } = parseArgs(argv)
   const command = positional[0]
@@ -251,7 +224,7 @@ export async function runCli(argv) {
       const anon = new StoryTokClient({ client: clientName })
       const started = await anon.startDeviceLogin(clientName)
       print(`Open ${started.verification_uri_complete}`)
-      print(`and approve code ${started.user_code} (expires in ${Math.round(started.expires_in / 60)} min). Waiting…`)
+      print(`and approve code ${started.user_code} (expires in ${Math.round(started.expires_in / 60)} min). Waiting...`)
       const done = await anon.finishDeviceLogin(started.device_code, {
         intervalS: started.interval ?? 3,
         timeoutS: asNumber(flags.timeout, Math.min(600, started.expires_in ?? 600)),
@@ -268,8 +241,15 @@ export async function runCli(argv) {
       delete config.apiKey
       delete config.keyName
       await writeConfig(config)
-      print("Forgot the stored key. Revoke it at any time in Settings → Developer.")
+      print("Forgot the stored key. Revoke it at any time in Settings -> Developer.")
       return 0
+    }
+
+    if (command === "captions" || command === "splitscreen" || command === "highlights") {
+      throw new StoryTokError(
+        `The "${command}" format has been retired. Use "storytok story" (AI story or gameplay) or "storytok text" instead.`,
+        { code: "format_retired" },
+      )
     }
 
     const client = new StoryTokClient({ apiKey: await resolveApiKey(), client: clientName })
@@ -277,23 +257,26 @@ export async function runCli(argv) {
     switch (command) {
       case "account": {
         const data = await client.account()
-        print(json ? data : data)
+        print(data)
         return 0
       }
       case "catalog": {
         const data = await client.catalog()
-        const only = ["voices", "backgrounds", "presets", "themes", "types", "music"].find((k) => flags[k])
+        const only = ["voices", "aiStyles", "backgrounds", "presets", "themes", "music", "longform"].find((k) => flags[k])
+        const voices = (data.voices ?? []).filter((v) => flags.legacyVoices || !v.legacy)
         if (!only) {
           print(json ? data : {
-            voices: data.voices.map((v) => `${v.id}${v.premium ? " (premium)" : ""} · ${v.language}`),
-            caption_presets: data.caption_presets.map((p) => p.id),
-            chat_themes: data.chat_themes.map((t) => t.id),
-            highlight_types: data.highlight_types,
-            backgrounds: data.backgrounds,
-            music: data.music,
+            voices: voices.map((v) => `${v.id} (${v.name ?? v.id}) · ${v.language}`),
+            ai_visual_styles: (data.ai_visual_styles ?? []).map((s) => `${s.id}: ${s.label}`),
+            caption_presets: (data.caption_presets ?? []).map((p) => p.id),
+            chat_themes: (data.chat_themes ?? []).map((t) => t.id),
+            backgrounds: data.backgrounds ?? [],
+            music: data.music ?? [],
           })
+        } else if (only === "voices") {
+          print(voices)
         } else {
-          const key = { presets: "caption_presets", themes: "chat_themes", types: "highlight_types" }[only] ?? only
+          const key = { aiStyles: "ai_visual_styles", presets: "caption_presets", themes: "chat_themes" }[only] ?? only
           print(data[key])
         }
         return 0
@@ -325,11 +308,14 @@ export async function runCli(argv) {
           voice: flags.voice,
           speed: asNumber(flags.speed, 1.2),
           background: flags.background,
+          aiVisuals: storyAiVisualsFromFlags(flags),
           captions: flags.captions,
           intro: Boolean(flags.intro),
           introUsername: flags.introUsername ?? introUsername,
           introUpvotes: asNumber(flags.introUpvotes, introUpvotes),
           introComments: asNumber(flags.introComments, introComments),
+          hookTitle: flags.hookTitle,
+          soundEffects: flags.sfx,
           music: flags.music,
         })
         const result = await createFlow(client, payload, { flags, json })
@@ -353,65 +339,39 @@ export async function runCli(argv) {
         print(json ? result : `Job ${result.job.id} is ${result.job.status}. ${siteUrl()}/job/${result.job.id}`)
         return 0
       }
-      case "captions":
-      case "splitscreen":
-      case "highlights": {
-        const file = positional[1]
-        if (!file) throw new StoryTokError(`Usage: storytok ${command} <video> [options]`, { code: "invalid_input" })
-        const durationSeconds = await probeDurationSeconds(file)
-        if (!json) print(`Uploading ${file}${durationSeconds ? ` (${formatMinutes(durationSeconds / 60)})` : ""}…`)
-        const uploadId = await client.uploadFile(file)
-        const trim = parseTrim(flags.trim)
-        const payload =
-          command === "captions"
-            ? buildCaptionsJob({ title: flags.title, uploadId, captions: flags.captions, trim, barStyle: flags.bars, music: flags.music })
-            : command === "splitscreen"
-              ? buildSplitscreenJob({
-                  title: flags.title,
-                  uploadId,
-                  layout: flags.layout,
-                  background: flags.background,
-                  facecam: flags.facecam ? Object.fromEntries(["x", "y", "w", "h"].map((k, i) => [k, Number(String(flags.facecam).split(",")[i])])) : undefined,
-                  captions: flags.captions,
-                  trim,
-                  barStyle: flags.bars,
-                  music: flags.music,
-                })
-              : buildHighlightsJob({
-                  title: flags.title,
-                  uploadId,
-                  clipCount: asNumber(flags.clips, 3),
-                  clipLength: asNumber(flags.length, 30),
-                  autoLength: !flags.fixedLength,
-                  clipStyle: flags.style,
-                  highlightType: flags.type,
-                  backgrounds: flags.backgrounds ? String(flags.backgrounds).split(",") : [],
-                  captions: flags.captions,
-                  trim,
-                  barStyle: flags.bars,
-                })
-        const result = await createFlow(client, payload, { flags, durationSeconds, json })
-        print(json ? result : `Job ${result.job.id} is ${result.job.status}. ${siteUrl()}/job/${result.job.id}`)
-        return 0
-      }
       case "estimate": {
         const format = positional[1]
+        if (["captions", "subtitles", "splitscreen", "highlights"].includes(format)) {
+          throw new StoryTokError(`The "${format}" format has been retired. Estimate "story" or "text" instead.`, { code: "format_retired" })
+        }
         let estimateInput
         if (format === "stories" || format === "story") {
-          estimateInput = { jobType: "stories", content: await readScript(flags), voice: flags.voice, voice_speed: asNumber(flags.speed, 1.2) }
-        } else if (format === "fake_text" || format === "text") {
-          const payload = buildTextingJob({ contact: flags.contact ?? "Them", messages: await readMessages(flags), voices: { left: flags.leftVoice, right: flags.rightVoice }, narration: flags.narration === false ? "none" : "both", speed: asNumber(flags.speed, 1.2), background: flags.background ?? "GTA 1.webm" })
+          const aiVisuals = storyAiVisualsFromFlags(flags)
+          const payload = buildStoryJob({
+            title: flags.title ?? "Estimate",
+            script: await readScript(flags),
+            voice: flags.voice,
+            speed: asNumber(flags.speed, 1.2),
+            background: aiVisuals ? undefined : (flags.background ?? "GTA 1.webm"),
+            aiVisuals,
+            intro: Boolean(flags.intro),
+          })
           estimateInput = estimateInputFor(payload)
-        } else if (["captions", "subtitles", "splitscreen", "highlights"].includes(format)) {
-          const file = positional[2]
-          const seconds = file ? await probeDurationSeconds(file) : asNumber(flags.seconds, undefined)
-          if (!seconds) throw new StoryTokError("Give a video file (with ffprobe installed) or --seconds N.", { code: "invalid_input" })
-          estimateInput = { jobType: format === "captions" ? "subtitles" : format, duration_seconds: seconds, ...(parseTrim(flags.trim) ? { trim_start: parseTrim(flags.trim).start, trim_end: parseTrim(flags.trim).end } : {}) }
+        } else if (format === "fake_text" || format === "text") {
+          const payload = buildTextingJob({
+            contact: flags.contact ?? "Them",
+            messages: await readMessages(flags),
+            voices: { left: flags.leftVoice, right: flags.rightVoice },
+            narration: flags.narration === false ? "none" : "both",
+            speed: asNumber(flags.speed, 1.2),
+            background: flags.background ?? "GTA 1.webm",
+          })
+          estimateInput = estimateInputFor(payload)
         } else {
-          throw new StoryTokError("Usage: storytok estimate <story|text|captions|splitscreen|highlights> …", { code: "invalid_input" })
+          throw new StoryTokError("Usage: storytok estimate <story|text> ...", { code: "invalid_input" })
         }
         const { estimate } = await client.estimate(estimateInput)
-        print(json ? estimate : describeEstimate(estimate))
+        print(json ? estimate : summarizeEstimate(estimate))
         return 0
       }
       case "job":
@@ -422,7 +382,7 @@ export async function runCli(argv) {
           command === "wait" || flags.wait
             ? await client.waitForJob(id, { timeoutS: asNumber(flags.timeout, 240), onProgress: (job) => { if (!json) output.write(`  ${job.status} ${job.progress ?? 0}% ${job.stage ?? ""}\n`) } })
             : await client.getJob(id)
-        print(json ? result : `${result.job.status} · ${result.job.progress ?? 0}% · ${result.job.stage ?? ""}${result.download_url ? `\nDownload: ${result.download_url}` : ""}`)
+        print(json ? result : `${result.job.status} | ${result.job.progress ?? 0}% | ${result.job.stage ?? ""}${result.download_url ? `\nDownload: ${result.download_url}` : ""}`)
         return 0
       }
       case "download": {

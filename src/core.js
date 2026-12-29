@@ -1,24 +1,27 @@
-// Shared core for the StoryTok CLI and MCP server: HTTP client, uploads,
+// Shared core for the StoryTok CLI and MCP server: HTTP client,
 // estimates, job creation with retry-safe idempotency, waiting, downloads,
-// and the device-code login. Plain ESM, Node 20+ (openAsBlob), no build step.
+// and the device-code login. Plain ESM, Node 20+, no build step.
 
 import { createHash, randomUUID } from "node:crypto"
-import { createWriteStream, openAsBlob, readFileSync } from "node:fs"
-import { mkdir, readFile, stat, writeFile, chmod } from "node:fs/promises"
+import { createWriteStream, readFileSync } from "node:fs"
+import { mkdir, readFile, writeFile, chmod } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
 import { pipeline } from "node:stream/promises"
 import { Readable } from "node:stream"
-import { execFile } from "node:child_process"
-import { promisify } from "node:util"
 
-// Read from package.json so the CLI, MCP server and client header never lag a release.
 export const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version
 export const DEFAULT_BASE_URL = "https://storytok.ai/api/v1"
 export const SITE_URL = "https://storytok.ai"
-export const FORMATS = ["stories", "fake_text", "subtitles", "splitscreen", "highlights"]
+export const FORMATS = ["stories", "fake_text"]
+export const RETIRED_FORMATS = ["subtitles", "splitscreen", "highlights"]
 
-const execFileAsync = promisify(execFile)
+// Default realistic ElevenLabs voices matching the StoryTok studio.
+export const DEFAULT_VOICE_ID = "nPczCjzI2devNBz1zQrb" // Brian
+export const DEFAULT_TEXTING_VOICES = {
+  left: "TX3LPaxmHKxFdv7VOQHJ", // Liam
+  right: "cgSgspJ2msm6clMCkdW9", // Jessica
+}
 
 /* ------------------------------------------------------------------ *
  * Config: STORYTOK_API_KEY env wins; otherwise ~/.config/storytok/config.json
@@ -54,7 +57,6 @@ export async function resolveApiKey() {
 export function baseUrl() {
   const raw = process.env.STORYTOK_API_URL?.trim()
   if (!raw) return DEFAULT_BASE_URL
-  // Accept either the site origin or the full /api/v1 base.
   const trimmed = raw.replace(/\/+$/, "")
   return trimmed.endsWith("/api/v1") ? trimmed : `${trimmed}/api/v1`
 }
@@ -64,7 +66,7 @@ export function siteUrl() {
 }
 
 /* ------------------------------------------------------------------ *
- * HTTP
+ * HTTP & Errors
  * ------------------------------------------------------------------ */
 
 export class StoryTokError extends Error {
@@ -77,11 +79,50 @@ export class StoryTokError extends Error {
   }
 }
 
-/**
- * @param {object} options
- * @param {string} [options.apiKey]
- * @param {string} [options.client]  e.g. "claude-code/2.1" — sent as X-StoryTok-Client
- */
+/** Formats an API or validation error into a concise message with field issues and a next step. */
+export function formatErrorForAgent(error) {
+  if (!(error instanceof StoryTokError)) {
+    return { code: "unexpected", message: String(error?.message ?? error), next: "Check the inputs and try again." }
+  }
+  const details = error.details && typeof error.details === "object" ? error.details : {}
+  const issues = Array.isArray(details.issues)
+    ? details.issues.map((issue) => ({
+        path: Array.isArray(issue.path) ? issue.path.join(".") : String(issue.path ?? ""),
+        message: String(issue.message ?? ""),
+      }))
+    : undefined
+
+  let next = "Fix the reported issue and try again."
+  if (error.code === "no_api_key" || error.code === "unauthorized") {
+    next = `Run \`npx -y storytok-agent login\` in your terminal, or set STORYTOK_API_KEY from ${siteUrl()}/settings/developer.`
+  } else if (error.code === "plan_required") {
+    next = `Upgrade to a plan with API access (Creator, Studio or Scale) at ${details.upgrade_url ?? `${siteUrl()}/pricing`}.`
+  } else if (error.code === "insufficient_credits") {
+    next = `Add credits or upgrade at ${siteUrl()}/pricing, then retry.`
+  } else if (error.code === "daily_cap_reached") {
+    next = `Raise this key's daily credit cap at ${siteUrl()}/settings/developer or wait until the 24-hour window rolls over.`
+  } else if (error.code === "too_many_active_jobs") {
+    next = "Wait for a running video to finish (check list_jobs), then retry with the same inputs."
+  } else if (error.code === "format_retired") {
+    next = "Use create_story_video (gameplay, AI story, or 16:9) or create_texting_story instead."
+  } else if (error.code === "request_in_progress") {
+    next = "Wait a few seconds and check list_jobs or retry with the same inputs."
+  } else if (error.code === "timeout" || error.code === "network_error") {
+    next = `Check connectivity to ${siteUrl()} and retry once.`
+  }
+
+  return {
+    code: error.code ?? "error",
+    message: error.message,
+    ...(error.status ? { status: error.status } : {}),
+    ...(issues?.length ? { issues } : {}),
+    ...(details.upgrade_url ? { upgrade_url: details.upgrade_url } : {}),
+    ...(details.daily_cap !== undefined ? { daily_cap: details.daily_cap, reserved_today: details.reserved_today } : {}),
+    ...(details.shortfall !== undefined ? { shortfall: details.shortfall } : {}),
+    next,
+  }
+}
+
 export class StoryTokClient {
   constructor({ apiKey, client } = {}) {
     this.apiKey = apiKey ?? null
@@ -99,7 +140,7 @@ export class StoryTokClient {
     if (auth) {
       if (!this.apiKey) {
         throw new StoryTokError(
-          "No API key. Run `storytok login`, or set STORYTOK_API_KEY (create one at storytok.ai/settings/developer).",
+          `No API key. Run \`npx -y storytok-agent login\`, or set STORYTOK_API_KEY (create one at ${siteUrl()}/settings/developer).`,
           { code: "no_api_key" },
         )
       }
@@ -121,7 +162,9 @@ export class StoryTokClient {
     } catch (cause) {
       const timedOut = cause?.name === "TimeoutError" || cause?.name === "AbortError"
       throw new StoryTokError(
-        timedOut ? `StoryTok did not answer within ${Math.round(timeoutMs / 1000)} s (${method} ${path}).` : `Could not reach StoryTok at ${this.baseUrl}: ${cause?.cause?.message ?? cause?.message ?? cause}`,
+        timedOut
+          ? `StoryTok did not answer within ${Math.round(timeoutMs / 1000)} s (${method} ${route}).`
+          : `Could not reach StoryTok at ${this.base}: ${cause?.cause?.message ?? cause?.message ?? cause}`,
         { code: timedOut ? "timeout" : "network_error" },
       )
     }
@@ -161,34 +204,30 @@ export class StoryTokClient {
     return this.get("/catalog")
   }
 
-  async listJobs({ limit = 20, status, jobType } = {}) {
+  async listJobs({ limit = 20, status, jobType, versions } = {}) {
     const params = new URLSearchParams({ limit: String(limit) })
     if (status) params.set("status", status)
     if (jobType) params.set("job_type", jobType)
+    if (versions) params.set("versions", versions)
     return this.get(`/jobs?${params}`)
   }
 
   async getJob(jobId, { wait = 0 } = {}) {
+    if (!UUID_RE.test(String(jobId))) throw new StoryTokError("Job id must be a UUID.", { code: "invalid_input" })
     const suffix = wait > 0 ? `?wait=${Math.min(60, Math.floor(wait))}` : ""
     return this.get(`/jobs/${encodeURIComponent(jobId)}${suffix}`, { timeoutMs: 90_000 })
   }
 
-  /**
-   * Blocks until the job is terminal or `timeoutS` passes, using the API's
-   * long-poll so there is one open request instead of a tight loop.
-   */
   async waitForJob(jobId, { timeoutS = 240, onProgress } = {}) {
     const deadline = Date.now() + timeoutS * 1000
     let last
     while (true) {
       const remaining = Math.max(0, Math.floor((deadline - Date.now()) / 1000))
       const startedAt = Date.now()
-      last = await this.getJob(jobId, { wait: Math.min(60, remaining) })
+      last = await this.getJob(jobId, { wait: Math.min(45, remaining) })
       await onProgress?.(last.job)
       if (["completed", "failed", "canceled"].includes(last.job.status)) return last
       if (Date.now() >= deadline) return { ...last, timed_out: true }
-      // If the server answered instantly (no long-poll support upstream), do
-      // not spin: pace the loop at 2 s.
       if (Date.now() - startedAt < 1000) await sleep(2000)
     }
   }
@@ -203,47 +242,12 @@ export class StoryTokClient {
 
   /* ---------------------------- write --------------------------- */
 
-  /**
-   * Creates a job. `idempotencyKey` defaults to a hash of the payload, so an
-   * identical retry within 24 h returns the original job instead of a
-   * second render. Pass your own key to force a fresh render of the same
-   * inputs (e.g. `randomUUID()`).
-   */
   async createJob(payload, { idempotencyKey } = {}) {
     const key = idempotencyKey ?? `auto-${createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 40)}`
     return this.post("/jobs", payload, { headers: { "idempotency-key": key } })
   }
 
-  /** Declare → PUT → complete. Returns the upload id to use as source_upload_id. */
-  async uploadFile(filePath, { onProgress } = {}) {
-    const info = await stat(filePath)
-    if (!info.isFile()) throw new StoryTokError(`Not a file: ${filePath}`, { code: "invalid_file" })
-    if (info.size < MIN_UPLOAD_BYTES) throw new StoryTokError(`File is too small to be a video (${info.size} bytes).`, { code: "invalid_file" })
-    const contentType = contentTypeFor(filePath)
-    if (!contentType) {
-      throw new StoryTokError(`Unsupported file type "${path.extname(filePath) || "(none)"}". Use ${SUPPORTED_EXTENSIONS.join(", ")}.`, { code: "invalid_file" })
-    }
-    const declared = await this.post("/uploads", {
-      filename: path.basename(filePath),
-      content_type: contentType,
-      size_bytes: info.size,
-    })
-    const upload = declared.upload
-    onProgress?.({ stage: "uploading", bytes: info.size })
-    // openAsBlob streams from disk without loading the file into memory.
-    const put = await fetch(upload.url, {
-      method: "PUT",
-      headers: { "content-type": contentType },
-      body: await openAsBlob(filePath, { type: contentType }),
-      signal: AbortSignal.timeout(30 * 60_000),
-    })
-    if (!put.ok) throw new StoryTokError(`Upload failed (${put.status})`, { status: put.status, code: "upload_failed" })
-    const completed = await this.post(`/uploads/${upload.id}/complete`)
-    onProgress?.({ stage: "verified" })
-    return completed.upload?.id ?? upload.id
-  }
-
-  /** Saves the finished MP4 (or every highlight clip plus the zip) into destDir. */
+  /** Saves the finished MP4 (or historical highlight clips + zip) into destDir. */
   async download(jobId, destDir = process.cwd()) {
     if (!UUID_RE.test(String(jobId))) throw new StoryTokError("Job id must be a UUID.", { code: "invalid_input" })
     const result = await this.getJob(jobId)
@@ -281,13 +285,11 @@ export class StoryTokClient {
     return this.post("/device/code", { client: safe }, { auth: false })
   }
 
-  /** Polls until approved/expired. Returns { api_key, key_name }. */
   async finishDeviceLogin(deviceCode, { intervalS = 3, timeoutS = 600, onTick } = {}) {
     const deadline = Date.now() + timeoutS * 1000
     while (Date.now() < deadline) {
       try {
-        const data = await this.post("/device/token", { device_code: deviceCode }, { auth: false })
-        return data
+        return await this.post("/device/token", { device_code: deviceCode }, { auth: false })
       } catch (error) {
         if (error instanceof StoryTokError && error.status === 428) {
           onTick?.()
@@ -302,7 +304,7 @@ export class StoryTokClient {
 }
 
 /* ------------------------------------------------------------------ *
- * Format builders: friendly inputs → API payloads
+ * Format builders: friendly inputs -> API payloads
  * ------------------------------------------------------------------ */
 
 const DEFAULT_CAPTIONS = {
@@ -313,43 +315,84 @@ const DEFAULT_CAPTIONS = {
   position: "center",
 }
 
-/** "hormozi" → full subtitle_style; an object is merged over the defaults. */
-export function captionStyle(input) {
-  if (!input) return { ...DEFAULT_CAPTIONS, preset: "classic" }
-  if (typeof input === "string") return { ...DEFAULT_CAPTIONS, preset: input }
-  return { ...DEFAULT_CAPTIONS, ...input }
+const AI_STORY_DEFAULT_CAPTIONS = {
+  ...DEFAULT_CAPTIONS,
+  text_color: "#ffffff",
+  border_color: "#0b0b12",
+  position: "bottom",
+  preset: "pulse",
+}
+
+export function captionStyle(input, { aiVisuals = false } = {}) {
+  const base = aiVisuals ? AI_STORY_DEFAULT_CAPTIONS : { ...DEFAULT_CAPTIONS, preset: "classic" }
+  if (!input) return { ...base }
+  if (typeof input === "string") return { ...base, preset: input }
+  return { ...base, ...input }
 }
 
 export function buildStoryJob({
   title,
   script,
-  voice = "Joanna",
+  voice = DEFAULT_VOICE_ID,
   speed = 1.2,
   background,
+  aiVisuals,
+  stage3d,
   captions,
   intro = false,
   introUsername,
   introUpvotes,
   introComments,
+  hookTitle,
+  soundEffects,
+  niche,
+  aspectRatio,
+  chapters,
+  longform,
   music,
 }) {
   if (!title) throw new StoryTokError("A title is required.", { code: "invalid_input" })
   if (!script) throw new StoryTokError("A script is required.", { code: "invalid_input" })
-  if (!background) throw new StoryTokError("Pick a background from the catalog.", { code: "invalid_input" })
+  const sources = Number(Boolean(background)) + Number(Boolean(aiVisuals)) + Number(Boolean(stage3d))
+  if (sources !== 1) {
+    throw new StoryTokError("Pick exactly one visual source: background, ai_visuals, or stage3d.", { code: "invalid_input" })
+  }
   const jobData = {
     title,
     content: script,
     voice,
     voice_speed: speed,
-    background,
-    subtitle_style: captionStyle(captions),
+    subtitle_style: captionStyle(captions, { aiVisuals: Boolean(aiVisuals) }),
     enable_intro: Boolean(intro),
+  }
+  if (background) jobData.background = background
+  if (aiVisuals) {
+    jobData.ai_visuals = {
+      style: aiVisuals.style,
+      ...(aiVisuals.motion ? { motion: aiVisuals.motion } : {}),
+      ...(aiVisuals.cast?.length ? { cast: aiVisuals.cast } : {}),
+      ...(aiVisuals.scene_notes ? { scene_notes: aiVisuals.scene_notes } : {}),
+    }
+  }
+  if (stage3d) {
+    jobData.stage3d = {
+      look: stage3d.look,
+      ...(stage3d.template ? { template: stage3d.template } : {}),
+      ...(stage3d.cast?.length ? { cast: stage3d.cast } : {}),
+      ...(stage3d.notes ? { notes: stage3d.notes } : {}),
+    }
   }
   if (intro) {
     if (introUsername) jobData.intro_username = introUsername
     if (Number.isFinite(introUpvotes)) jobData.intro_upvotes = introUpvotes
     if (Number.isFinite(introComments)) jobData.intro_comments = introComments
   }
+  if (hookTitle !== undefined) jobData.hook_title = hookTitle
+  if (soundEffects !== undefined) jobData.sound_effects = Boolean(soundEffects)
+  if (niche) jobData.niche = niche
+  if (aspectRatio) jobData.aspect_ratio = aspectRatio
+  if (chapters) jobData.chapters = chapters
+  if (longform) jobData.longform = longform
   if (music) jobData.music = musicFor(music)
   return { jobType: "stories", preset: "modern", jobData }
 }
@@ -376,13 +419,17 @@ export function buildTextingJob({
     text: String(message.text ?? "").trim(),
     delay_ms: pauseToMs(message.pause ?? message.delay_ms),
   }))
+  const resolvedVoices = {
+    left: voices?.left ?? DEFAULT_TEXTING_VOICES.left,
+    right: voices?.right ?? DEFAULT_TEXTING_VOICES.right,
+  }
   const jobData = {
     title: title || `${contact}: ${normalized[0].text.slice(0, 40)}`,
     contact_name: contact,
     messages: normalized,
     theme,
     narration,
-    voices: narration === "none" ? { left: "Matthew", right: "Joanna" } : { left: voices?.left ?? "Matthew", right: voices?.right ?? "Joanna" },
+    voices: resolvedVoices,
     voice_speed: speed,
     sfx: Boolean(sfx),
     background,
@@ -391,60 +438,28 @@ export function buildTextingJob({
   return { jobType: "fake_text", preset: "modern", jobData }
 }
 
-export function buildCaptionsJob({ title, uploadId, captions, trim, barStyle = "blur", music }) {
-  const jobData = { title: title || "Captioned video", source_upload_id: uploadId, subtitle_style: captionStyle(captions), bar_style: barStyle }
-  applyTrim(jobData, trim)
-  if (music) jobData.music = musicFor(music)
-  return { jobType: "subtitles", preset: "modern", jobData }
-}
-
-export function buildSplitscreenJob({ title, uploadId, layout = "classic", background, facecam, captions, trim, barStyle = "blur", music }) {
-  if (layout === "classic" && !background) throw new StoryTokError("Classic split screen needs a background.", { code: "invalid_input" })
-  const jobData = { title: title || "Split screen", source_upload_id: uploadId, layout, subtitle_style: captionStyle(captions), bar_style: barStyle }
-  if (layout === "classic") jobData.background = background
-  if (layout === "streamer") {
-    const cam = facecam ?? { x: 0.02, y: 0.02, w: 0.3, h: 0.3 }
-    if (["x", "y", "w", "h"].some((k) => !Number.isFinite(cam[k]) || cam[k] < 0 || cam[k] > 1) || cam.w === 0 || cam.h === 0) {
-      throw new StoryTokError("facecam needs x, y, w, h as fractions of the frame (0–1), e.g. 0.02,0.02,0.3,0.3.", { code: "invalid_input" })
-    }
-    jobData.facecam = cam
-  }
-  applyTrim(jobData, trim)
-  if (music) jobData.music = musicFor(music)
-  return { jobType: "splitscreen", preset: "modern", jobData }
-}
-
-export function buildHighlightsJob({ title, uploadId, clipCount = 3, clipLength = 30, autoLength = true, clipStyle = "subtitles", highlightType = "engaging_content", backgrounds = [], captions, trim, barStyle = "blur" }) {
-  if (clipStyle === "splitscreen" && backgrounds.length === 0) {
-    throw new StoryTokError("Split-screen highlights need at least one background key (see the catalog).", { code: "invalid_input" })
-  }
-  const jobData = {
-    title: title || "Highlights",
-    source_upload_id: uploadId,
-    clip_count: clipCount,
-    clip_length: clipLength,
-    auto_clip_length: Boolean(autoLength),
-    clip_style: clipStyle,
-    highlight_type: highlightType,
-    backgrounds: clipStyle === "splitscreen" ? backgrounds : [],
-    subtitle_style: captionStyle(captions),
-    bar_style: barStyle,
-  }
-  applyTrim(jobData, trim)
-  return { jobType: "highlights", preset: "modern", jobData }
-}
-
-/** Converts a job payload into the matching /estimate request. */
-export function estimateInputFor(payload, { durationSeconds } = {}) {
+/** Converts a job payload into the matching /estimate request without dropping intro, AI visuals or 16:9 fields. */
+export function estimateInputFor(payload) {
   const { jobType, jobData } = payload
   if (jobType === "stories") {
-    return { jobType, content: jobData.content, voice: jobData.voice, voice_speed: jobData.voice_speed }
+    return {
+      jobType,
+      content: jobData.content,
+      voice: jobData.voice,
+      voice_speed: jobData.voice_speed,
+      enable_intro: Boolean(jobData.enable_intro),
+      ...(jobData.enable_intro && jobData.title ? { title: jobData.title } : {}),
+      ...(jobData.ai_visuals ? { ai_visuals: jobData.ai_visuals } : {}),
+      ...(jobData.stage3d ? { stage3d: jobData.stage3d } : {}),
+      ...(jobData.aspect_ratio ? { aspect_ratio: jobData.aspect_ratio } : {}),
+      ...(jobData.longform ? { longform: jobData.longform } : {}),
+      ...(jobData.chapters ? { chapters: jobData.chapters } : {}),
+    }
   }
   if (jobType === "fake_text") {
     return { jobType, messages: jobData.messages, voices: jobData.voices, narration: jobData.narration, voice_speed: jobData.voice_speed }
   }
-  if (!durationSeconds) return null
-  return { jobType, duration_seconds: durationSeconds, trim_start: jobData.trim_start, trim_end: jobData.trim_end }
+  return null
 }
 
 /* ------------------------------------------------------------------ *
@@ -452,6 +467,9 @@ export function estimateInputFor(payload, { durationSeconds } = {}) {
  * ------------------------------------------------------------------ */
 
 const PAUSES = { none: 0, short: 700, medium: 1500, long: 3000 }
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const ALLOWED_IMAGE_MIME = new Set(["image/jpeg", "image/png", "image/webp"])
+const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024
 
 export function pauseToMs(value) {
   if (value === undefined || value === null || value === "") return 0
@@ -461,54 +479,17 @@ export function pauseToMs(value) {
   return Number.isFinite(n) ? Math.max(0, Math.min(5000, Math.round(n))) : 0
 }
 
-function applyTrim(jobData, trim) {
-  if (!trim) return
-  if (Number.isFinite(trim.start) && trim.start > 0) jobData.trim_start = trim.start
-  if (Number.isFinite(trim.end) && trim.end > 0) jobData.trim_end = trim.end
-}
-
-// Mirrors the API's upload allow-list (lib/upload/server.ts); .m4v is MP4.
-const CONTENT_TYPES = {
-  ".mp4": "video/mp4",
-  ".m4v": "video/mp4",
-  ".mov": "video/quicktime",
-  ".webm": "video/webm",
-  ".avi": "video/x-msvideo",
-}
-export const SUPPORTED_EXTENSIONS = Object.keys(CONTENT_TYPES)
-export const MIN_UPLOAD_BYTES = 10 * 1024
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-
-/** Returns the MIME type the API accepts for this file, or null if unsupported. */
-export function contentTypeFor(filePath) {
-  return CONTENT_TYPES[path.extname(filePath).toLowerCase()] ?? null
-}
-
-/** `music` may be a catalog key or {key, volume 0–100}; the API wants an integer volume. */
 export function musicFor(music) {
   if (typeof music === "string") return { key: music, volume: 18 }
   const volume = music.volume === undefined ? 18 : Math.round(Number(music.volume))
-  if (!Number.isFinite(volume) || volume < 0 || volume > 100) throw new StoryTokError("music.volume must be 0–100.", { code: "invalid_input" })
+  if (!Number.isFinite(volume) || volume < 0 || volume > 100) throw new StoryTokError("music.volume must be 0-100.", { code: "invalid_input" })
   return { key: music.key, volume }
 }
 
-/** Where downloads go when the caller gives no directory. */
 export function defaultDownloadDir() {
   const cwd = process.cwd()
-  // MCP hosts like Claude Desktop start servers at "/", which is not a place to save videos.
   if (cwd === path.parse(cwd).root) return path.join(homedir(), "Downloads", "storytok")
   return cwd
-}
-
-/** Source length via ffprobe when installed; null otherwise (estimate then falls back to 1 credit). */
-export async function probeDurationSeconds(filePath) {
-  try {
-    const { stdout } = await execFileAsync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", filePath])
-    const seconds = Number(stdout.trim())
-    return Number.isFinite(seconds) && seconds > 0 ? seconds : null
-  } catch {
-    return null
-  }
 }
 
 export function slugify(value, max = 48) {
@@ -517,7 +498,6 @@ export function slugify(value, max = 48) {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
   if (full.length <= max) return full || "video"
-  // Cut at a word boundary so file names never end mid-word.
   const cut = full.slice(0, max + 1)
   const boundary = cut.lastIndexOf("-")
   return (boundary > max / 2 ? cut.slice(0, boundary) : cut.slice(0, max)) || "video"
@@ -535,12 +515,36 @@ export function formatMinutes(minutes) {
   return s === 0 ? `${m} min` : `${m} min ${s} s`
 }
 
+export function summarizeEstimate(estimate) {
+  const parts = [`~${formatMinutes(estimate.estimated_minutes)}`, formatCredits(estimate.credits_required)]
+  if (estimate.motion_clips > 0) parts.push(`includes ${estimate.motion_clips} animated clip${estimate.motion_clips === 1 ? "" : "s"}`)
+  parts.push(`balance ${estimate.balance}`)
+  if (estimate.shortfall > 0) parts.push(`short by ${estimate.shortfall} (upgrade or top up at ${siteUrl()}/pricing)`)
+  return parts.join(" | ")
+}
+
 export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 export function newIdempotencyKey() {
   return randomUUID()
+}
+
+/** Fetches a small preview thumbnail as base64 for inline MCP image blocks. Returns null on any failure. */
+export async function fetchInlineImage(url) {
+  if (!url) return null
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(5_000) })
+    if (!response.ok) return null
+    const mimeType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase()
+    if (!ALLOWED_IMAGE_MIME.has(mimeType)) return null
+    const buf = Buffer.from(await response.arrayBuffer())
+    if (buf.length === 0 || buf.length > MAX_INLINE_IMAGE_BYTES) return null
+    return { type: "image", data: buf.toString("base64"), mimeType }
+  } catch {
+    return null
+  }
 }
 
 async function downloadTo(url, file) {
