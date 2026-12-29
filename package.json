@@ -1,7 +1,7 @@
 {
   "name": "storytok-agent",
-  "version": "0.1.2",
-  "description": "Make StoryTok videos (Reddit stories, texting stories, captions, split screen, highlights) from any coding agent: CLI, MCP server and agent skill.",
+  "version": "0.2.0",
+  "description": "Make StoryTok videos (AI stories, Reddit stories, texting stories, 16:9 YouTube videos) from any coding agent: CLI, MCP server and agent skill.",
   "type": "module",
   "bin": {
     "storytok": "bin/storytok.js"
@@ -29,6 +29,7 @@
     "cursor",
     "video",
     "tiktok",
+    "ai-story",
     "reddit-story",
     "faceless-video"
   ],
